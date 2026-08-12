@@ -401,6 +401,7 @@ class TripState(TypedDict, total=False):
     # ---- 流程控制 ----
     current_step: str  # init / fanout / aggregate / done
     error: Optional[str]
+    planner_used: str  # "DeepSeek" | "fallback" | ""
 
 
 # ============================================================

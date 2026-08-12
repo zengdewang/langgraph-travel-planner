@@ -171,7 +171,10 @@ async def _enrich_attraction_with_detail(attraction: Attraction) -> None:
 
     async with _DETAIL_SEMAPHORE:
         try:
-            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            try:
+                from trip_planner.amap_mcp.amap_server import get_amap_manager
+            except ImportError:
+                from amap_mcp.amap_server import get_amap_manager
             manager = await get_amap_manager()
             detail = await manager.get_poi_detail(attraction.poi_id)
         except Exception:
@@ -222,7 +225,10 @@ async def _enrich_hotel_with_detail(hotel: Hotel) -> None:
 
     async with _DETAIL_SEMAPHORE:
         try:
-            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            try:
+                from trip_planner.amap_mcp.amap_server import get_amap_manager
+            except ImportError:
+                from amap_mcp.amap_server import get_amap_manager
             manager = await get_amap_manager()
             detail = await manager.get_poi_detail(hotel.poi_id)
         except Exception:
@@ -326,8 +332,10 @@ _DEFAULT_SPOTS = _MOCK_SPOTS.get("杭州", _MOCK_SPOTS["杭州"])
 
 
 def _mock_attractions(city: str) -> AttractionList:
-    """生成模拟景点列表"""
-    raw_list = _MOCK_SPOTS.get(city, _DEFAULT_SPOTS)
+    """生成模拟景点列表（仅限硬编码城市；未知城市返回空列表）"""
+    raw_list = _MOCK_SPOTS.get(city, [])
+    if not raw_list:
+        print(f"  [mock] city '{city}' not in mock database, returning empty list")
     items: list[Attraction] = []
     for i, raw in enumerate(raw_list):
         items.append(Attraction(
@@ -381,7 +389,10 @@ _DEFAULT_HOTELS = _MOCK_HOTELS.get("杭州", _MOCK_HOTELS["杭州"])
 
 
 def _mock_hotels(city: str) -> HotelList:
-    raw_list = _MOCK_HOTELS.get(city, _DEFAULT_HOTELS)
+    """生成模拟酒店列表（仅限硬编码城市；未知城市返回空列表）"""
+    raw_list = _MOCK_HOTELS.get(city, [])
+    if not raw_list:
+        print(f"  [mock] city '{city}' not in mock database, returning empty list")
     items: list[Hotel] = []
     for raw in raw_list:
         items.append(Hotel(
@@ -703,7 +714,10 @@ async def _llm_plan_itinerary(
     Returns:
         Itinerary 对象，失败时返回 None（调用方降级到硬编码兜底）
     """
-    from trip_planner.utils.llm import get_llm
+    try:
+        from trip_planner.utils.llm import get_llm
+    except ImportError:
+        from utils.llm import get_llm
 
     prompt = _build_llm_prompt(req, attractions, weather, hotels)
     llm = get_llm()
@@ -760,26 +774,32 @@ async def spot_agent_node(state: TripState) -> dict[str, Any]:
     """
     node_start = time.perf_counter()
     request: TravelRequest = state["request"]
+    city_info = state.get("city")
     now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     source = "MCP" if USE_MCP else "mock"
-    print(f"  [spot_agent]   START @ {now_str} | city={request.city} | mode={source}")
+    print(f"  [spot_agent]   START @ {now_str} | city={request.city} | "
+          f"province={city_info.province if city_info else '?'} | mode={source}")
 
     attractions: AttractionList | None = None
 
     # ---- MCP 优先 ----
     if USE_MCP:
         try:
-            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            try:
+                from trip_planner.amap_mcp.amap_server import get_amap_manager
+            except ImportError:
+                from amap_mcp.amap_server import get_amap_manager
             manager = await get_amap_manager()
             raw_list = await manager.search_attractions(request.city)
-            if raw_list:
-                items = [a for a in (_parse_poi_to_attraction(r) for r in raw_list) if a is not None]
-                items = items[:20]  # 限制最多20个景点
-                if items:
-                    # 并行调用 detail 补全坐标/票价/评分（前10个）
-                    await _enrich_batch(items, _enrich_attraction_with_detail, max_enrich=10, label="spot_agent")
-                    attractions = AttractionList(city=request.city, items=items, total_count=len(items))
-                    print(f"  [spot_agent]   MCP returned {len(items)} spots")
+            items = [a for a in (_parse_poi_to_attraction(r) for r in raw_list) if a is not None]
+            items = items[:20]
+            # MCP 模式：无论有无结果都直接使用（空列表也接受，不降级 mock）
+            await _enrich_batch(items, _enrich_attraction_with_detail, max_enrich=min(10, len(items)), label="spot_agent")
+            attractions = AttractionList(city=request.city, items=items, total_count=len(items))
+            if items:
+                print(f"  [spot_agent]   MCP returned {len(items)} spots")
+            else:
+                print(f"  [spot_agent]   MCP returned 0 results for '{request.city}' — returning empty list")
         except Exception as e:
             print(f"  [spot_agent]   MCP failed: {e}  --> fallback to mock")
 
@@ -805,33 +825,42 @@ async def weather_agent_node(state: TripState) -> dict[str, Any]:
     """
     node_start = time.perf_counter()
     request: TravelRequest = state["request"]
+    city_info = state.get("city")
     now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     source = "MCP" if USE_MCP else "mock"
-    print(f"  [weather_agent] START @ {now_str} | city={request.city} | days={request.days} | mode={source}")
+    print(f"  [weather_agent] START @ {now_str} | city={request.city} | days={request.days} | "
+          f"province={city_info.province if city_info else '?'} | mode={source}")
+
+    if request.days > 7:
+        print(f"  [weather_agent] WARNING: {request.days} days requested, "
+              f"Amap weather only provides 4-day near-term forecast; long-range data is unreliable")
 
     weather: WeatherForecast | None = None
 
     # ---- MCP 优先 ----
     if USE_MCP:
         try:
-            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            try:
+                from trip_planner.amap_mcp.amap_server import get_amap_manager
+            except ImportError:
+                from amap_mcp.amap_server import get_amap_manager
             manager = await get_amap_manager()
             raw_list = await manager.get_weather(request.city)
-            if raw_list:
-                daily = []
-                for r in raw_list:
-                    dw = _parse_weather_to_daily(r)
-                    if dw is not None:
-                        daily.append(dw)
-                if daily:
-                    weather = WeatherForecast(
-                        city=request.city, adcode="", daily=daily, update_time=datetime.now(),
-                    )
-                    print(f"  [weather_agent] MCP returned {len(daily)} days forecast")
-                    # 高德天气MCP仅返回当前时刻起未来数日的短期预报，
-                    # 无法获取数月后的远期历史预报数据，当前用作天气趋势参考
-                    print(f"  [weather_agent] NOTE: Amap MCP weather only provides near-term forecast; "
-                          f"trip dates ({request.start_date}) may differ from forecast dates ({daily[0].forecast_date})")
+            daily = []
+            for r in raw_list:
+                dw = _parse_weather_to_daily(r)
+                if dw is not None:
+                    daily.append(dw)
+            # MCP 模式：有结果就用，没有就保持 None 等兜底
+            if daily:
+                weather = WeatherForecast(city=request.city, adcode="", daily=daily, update_time=datetime.now())
+                print(f"  [weather_agent] MCP returned {len(daily)} days forecast")
+            else:
+                print(f"  [weather_agent] MCP returned 0 results for '{request.city}'")
+            # 高德天气MCP仅返回当前时刻起未来数日的短期预报
+            print(f"  [weather_agent] NOTE: Amap MCP weather only provides near-term forecast; "
+                  f"trip dates ({request.start_date}) may differ from forecast dates "
+                  f"({daily[0].forecast_date if daily else 'N/A'})")
         except Exception as e:
             print(f"  [weather_agent] MCP failed: {e}  --> fallback to mock")
 
@@ -857,26 +886,32 @@ async def hotel_agent_node(state: TripState) -> dict[str, Any]:
     """
     node_start = time.perf_counter()
     request: TravelRequest = state["request"]
+    city_info = state.get("city")
     now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     source = "MCP" if USE_MCP else "mock"
-    print(f"  [hotel_agent]   START @ {now_str} | city={request.city} | mode={source}")
+    print(f"  [hotel_agent]   START @ {now_str} | city={request.city} | "
+          f"province={city_info.province if city_info else '?'} | mode={source}")
 
     hotels: HotelList | None = None
 
     # ---- MCP 优先 ----
     if USE_MCP:
         try:
-            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            try:
+                from trip_planner.amap_mcp.amap_server import get_amap_manager
+            except ImportError:
+                from amap_mcp.amap_server import get_amap_manager
             manager = await get_amap_manager()
             raw_list = await manager.search_hotels(request.city)
-            if raw_list:
-                items = [h for h in (_parse_poi_to_hotel(r) for r in raw_list) if h is not None]
-                items = items[:10]  # 限制最多10家酒店
-                if items:
-                    # 并行调用 detail 补全坐标/房价/星级（前5个）
-                    await _enrich_batch(items, _enrich_hotel_with_detail, max_enrich=5, label="hotel_agent")
-                    hotels = HotelList(city=request.city, items=items, total_count=len(items))
-                    print(f"  [hotel_agent]   MCP returned {len(items)} hotels")
+            items = [h for h in (_parse_poi_to_hotel(r) for r in raw_list) if h is not None]
+            items = items[:10]
+            # MCP 模式：无论有无结果都直接使用（空列表也接受，不降级 mock）
+            await _enrich_batch(items, _enrich_hotel_with_detail, max_enrich=min(5, len(items)), label="hotel_agent")
+            hotels = HotelList(city=request.city, items=items, total_count=len(items))
+            if items:
+                print(f"  [hotel_agent]   MCP returned {len(items)} hotels")
+            else:
+                print(f"  [hotel_agent]   MCP returned 0 results for '{request.city}' — returning empty list")
         except Exception as e:
             print(f"  [hotel_agent]   MCP failed: {e}  --> fallback to mock")
 
@@ -946,4 +981,4 @@ async def aggregate_planner_node(state: TripState) -> dict[str, Any]:
           f"elapsed {elapsed:.3f}s | {len(itinerary.daily_plans)} days | "
           f"planner={planner_used} | cost {itinerary.total_estimated_cost:.0f} yuan")
 
-    return {"itinerary": itinerary, "current_step": "done"}
+    return {"itinerary": itinerary, "current_step": "done", "planner_used": planner_used}

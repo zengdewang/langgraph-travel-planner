@@ -97,6 +97,41 @@ class AmapMCPManager:
         return None
 
     # ------------------------------------------------------------------
+    # 地理编码（辅助城市定位）
+    # ------------------------------------------------------------------
+
+    _geo_cache: dict[str, dict[str, str]] = {}  # city_name → {province, city, adcode}
+
+    async def _geocode_city(self, city: str) -> dict[str, str]:
+        """将城市名解析为省份+城市+adcode，缓存结果"""
+        if city in self._geo_cache:
+            return self._geo_cache[city]
+
+        tool = self._find_tool("maps_geo")
+        if tool is None:
+            return {}
+
+        try:
+            result = await tool.ainvoke({"address": city})
+            items = self._normalize_result(result)
+            if items and isinstance(items[0], dict):
+                geo = items[0]
+                info = {
+                    "province": str(geo.get("province", "")),
+                    "city": str(geo.get("city", "")),
+                    "district": str(geo.get("district", "")),
+                    "adcode": str(geo.get("adcode", "")),
+                    "location": str(geo.get("location", "")),
+                }
+                self._geo_cache[city] = info
+                return info
+        except Exception:
+            pass
+
+        self._geo_cache[city] = {}
+        return {}
+
+    # ------------------------------------------------------------------
     # 业务接口
     # ------------------------------------------------------------------
 
@@ -106,16 +141,25 @@ class AmapMCPManager:
         """
         搜索城市景点 POI。
 
-        使用 maps_text_search 工具，关键词 + 城市限定。
+        先地理编码获取行政区域，再用「省份+城市+关键词」精准搜索。
         """
         tool = self._find_tool("maps_text_search")
         if tool is None:
             raise RuntimeError("未找到 maps_text_search 工具")
 
+        # 地理编码获取省份上下文，避免 POI 歧义漂移
+        geo = await self._geocode_city(city)
+        province = geo.get("province", "")
+        geo_city = geo.get("city", city) if geo else city
+
+        # 构造搜索：省份限定 + 城市限定 + 关键词
+        search_city = f"{province}{geo_city}" if province else city
+        search_kw = f"{city}|{keywords}|风景名胜|公园|文化|博物馆|寺庙"
+
         result = await tool.ainvoke({
-            "keywords": f"{keywords}|风景名胜|公园|文化|博物馆|寺庙",
-            "city": city,
-            "citylimit": True,
+            "keywords": search_kw,
+            "city": search_city,
+            "citylimit": False if province else True,
         })
         return self._normalize_result(result)
 
@@ -123,30 +167,101 @@ class AmapMCPManager:
         """
         搜索城市酒店 POI。
 
-        使用 maps_text_search 工具。
+        策略：
+        1. 地理编码获取中心点坐标 + 行政区（district）
+        2. 用 maps_around_search 以中心点周边检索酒店
+        3. 校验结果属于目标行政区，过滤跨城市异地酒店
         """
-        tool = self._find_tool("maps_text_search")
-        if tool is None:
+        geo = await self._geocode_city(city)
+        location = geo.get("location", "")
+        district = geo.get("district", "")
+
+        # 优先周边检索（有坐标时）
+        if location:
+            around_tool = self._find_tool("maps_around_search")
+            if around_tool is not None:
+                try:
+                    result = await around_tool.ainvoke({
+                        "keywords": "酒店|宾馆|客栈|民宿|住宿",
+                        "location": location,
+                        "radius": "10000",  # 10km 半径
+                    })
+                    items = self._normalize_result(result)
+                    # 过滤：只保留目标行政区内的酒店
+                    filtered = self._filter_by_region(items, district)
+                    if filtered:
+                        return filtered
+                except Exception:
+                    pass
+
+        # 兜底：text_search（无坐标或周边检索失败）
+        text_tool = self._find_tool("maps_text_search")
+        if text_tool is None:
             raise RuntimeError("未找到 maps_text_search 工具")
 
-        result = await tool.ainvoke({
-            "keywords": "酒店|宾馆|住宿|旅馆",
-            "city": city,
-            "citylimit": True,
+        province = geo.get("province", "")
+        geo_city = geo.get("city", city) if geo else city
+        search_city = f"{province}{geo_city}" if province else city
+
+        result = await text_tool.ainvoke({
+            "keywords": f"{city}|酒店|宾馆|客栈|民宿",
+            "city": search_city,
+            "citylimit": False if province else True,
         })
-        return self._normalize_result(result)
+        items = self._normalize_result(result)
+        return self._filter_by_region(items, district)
+
+    @staticmethod
+    def _filter_by_region(items: list[dict[str, Any]], district: str) -> list[dict[str, Any]]:
+        """
+        按行政区过滤 POI，丢弃跨城市/跨区县结果。
+
+        POI 的 pname/cityname/adname 字段用于判断所属行政区域。
+        """
+        if not district:
+            return items
+
+        filtered: list[dict[str, Any]] = []
+        for item in items:
+            pname = str(item.get("pname", ""))
+            cityname = str(item.get("cityname", ""))
+            adname = str(item.get("adname", ""))
+            address = str(item.get("address", ""))
+            name = str(item.get("name", ""))
+
+            # 组合文本用于匹配
+            haystack = f"{pname}{cityname}{adname}{address}{name}"
+
+            # 区县名（去掉"县/区/市"后缀做宽松匹配）
+            district_core = district.replace("县", "").replace("区", "").replace("市", "")
+            if district_core and district_core in haystack:
+                filtered.append(item)
+                continue
+
+            # 若 POI 明确属于其他区县（有 adname 但不同），丢弃
+            if adname and district_core and district_core not in adname:
+                continue
+
+            # 无法判断时保留（保守策略，交给下游 LLM 判断）
+            filtered.append(item)
+
+        return filtered
 
     async def get_weather(self, city: str) -> list[dict[str, Any]]:
         """
         查询城市天气预报。
 
-        高德天气 MCP 返回多日预报数据。
+        优先用地理编码得到的 adcode，其次用城市名。
         """
         tool = self._find_tool("maps_weather")
         if tool is None:
-            raise RuntimeError("未找到天气查询工具，可用工具: " + str(list(self._tools.keys())))
+            raise RuntimeError("未找到天气查询工具")
 
-        result = await tool.ainvoke({"city": city})
+        # 尝试获取 adcode 做精准查询
+        geo = await self._geocode_city(city)
+        query = geo.get("adcode", city) if geo else city
+
+        result = await tool.ainvoke({"city": query})
         return self._normalize_result(result)
 
     async def get_poi_detail(self, poi_id: str) -> dict[str, Any] | None:
@@ -195,6 +310,8 @@ class AmapMCPManager:
                     result.extend(parsed["forecasts"])
                 elif "lives" in parsed:
                     result.extend(parsed["lives"])
+                elif "results" in parsed:
+                    result.extend(parsed["results"])
                 elif isinstance(parsed, dict):
                     result.append(parsed)
                 elif isinstance(parsed, list):

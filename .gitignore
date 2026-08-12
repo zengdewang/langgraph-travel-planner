@@ -26,3 +26,10 @@ CLAUDE.md
 # OS
 .DS_Store
 Thumbs.db
+
+# 本地截图（README 引用但不提交到 GitHub）
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
