@@ -395,8 +395,10 @@ def _mock_hotels(city: str) -> HotelList:
 
 
 # ============================================================
-# 内部工具：LLM 模拟规划（不变）
+# 内部工具：行程规划（LLM 优先 + 硬编码兜底）
 # ============================================================
+
+# ---- 硬编码兜底 ----
 
 def _build_itinerary(
     req: TravelRequest,
@@ -489,6 +491,258 @@ def _build_itinerary(
         total_estimated_cost=total_tickets + total_hotel + 150 * req.days * req.num_travelers,
         budget_items=budget_items, tips=tips, generated_at=datetime.now(),
     )
+
+
+# ---- LLM 规划器（DeepSeek） ----
+
+# LLM 输出的简化结构（仅名称/字符串，LLM 不生成完整 Pydantic 嵌套对象）
+from pydantic import BaseModel as _PydanticBase
+
+
+class _LLMDayPlan(_PydanticBase):
+    """LLM 输出的单日行程 — 仅含名称字符串"""
+    day: int = 1
+    morning_spots: list[str] = []
+    afternoon_spots: list[str] = []
+    evening_spots: list[str] = []
+    hotel: str = ""
+    notes: list[str] = []
+
+
+class _LLMBudgetItem(_PydanticBase):
+    category: str  # 交通/住宿/餐饮/门票/购物/其他
+    description: str
+    amount: float
+
+
+class _LLMTip(_PydanticBase):
+    category: str  # 交通/天气/安全/美食/购物/文化/通用
+    content: str
+    priority: int = 1
+
+
+class _LLMItinerary(_PydanticBase):
+    """LLM 输出的行程 JSON"""
+    daily_plans: list[_LLMDayPlan]
+    weather_summary: str = ""
+    budget_items: list[_LLMBudgetItem] = []
+    tips: list[_LLMTip] = []
+    total_estimated_cost: float = 0.0
+
+
+def _resolve_llm_output(
+    llm_out: _LLMItinerary,
+    req: TravelRequest,
+    attractions: AttractionList,
+    weather: WeatherForecast,
+    hotels: HotelList,
+) -> Itinerary:
+    """
+    将 LLM 名称输出解析为完整 Pydantic Itinerary。
+
+    通过名称匹配将景点/酒店字符串映射回完整的 Attraction / Hotel 对象。
+    匹配不到的对象静默跳过。
+    """
+    spot_by_name: dict[str, Attraction] = {}
+    for s in attractions.items:
+        spot_by_name[s.name] = s
+        # 也支持部分匹配（LLM 可能输出简称）
+        if s.name:
+            for part in s.name.split("·"):
+                spot_by_name[part.strip()] = s
+
+    hotel_by_name: dict[str, Hotel] = {}
+    for h in hotels.items:
+        hotel_by_name[h.name] = h
+        if h.name:
+            for part in h.name.replace("(", "（").replace(")", "）").split("（")[0:1]:
+                hotel_by_name[part.strip()] = h
+
+    def _find_spot(name: str) -> Attraction | None:
+        if name in spot_by_name:
+            return spot_by_name[name]
+        for key, val in spot_by_name.items():
+            if name in key or key in name:
+                return val
+        return None
+
+    def _find_hotel(name: str) -> Hotel | None:
+        if name in hotel_by_name:
+            return hotel_by_name[name]
+        for key, val in hotel_by_name.items():
+            if name in key or key in name:
+                return val
+        return None
+
+    daily_plans: list[DayPlan] = []
+    for dp in llm_out.daily_plans:
+        plan_date = req.start_date + timedelta(days=dp.day - 1)
+
+        # 匹配当日天气
+        day_weather: DailyWeather | None = None
+        for dw in weather.daily:
+            if dw.forecast_date == plan_date:
+                day_weather = dw
+                break
+        if day_weather is None and dp.day - 1 < len(weather.daily):
+            day_weather = weather.daily[dp.day - 1]
+
+        daily_plans.append(DayPlan(
+            day=dp.day,
+            plan_date=plan_date,
+            morning_sights=[s for name in dp.morning_spots if (s := _find_spot(name))],
+            afternoon_sights=[s for name in dp.afternoon_spots if (s := _find_spot(name))],
+            evening_sights=[s for name in dp.evening_spots if (s := _find_spot(name))],
+            hotel=_find_hotel(dp.hotel) if dp.hotel else (
+                hotels.items[dp.day - 1] if dp.day - 1 < len(hotels.items) else None
+            ),
+            weather=day_weather,
+            notes=dp.notes,
+        ))
+
+    valid_categories = {"交通", "住宿", "餐饮", "门票", "购物", "其他"}
+    budget_items = [
+        BudgetItem(
+            category=bi.category if bi.category in valid_categories else "其他",
+            description=bi.description,
+            amount=bi.amount,
+        )
+        for bi in llm_out.budget_items
+    ]
+
+    tip_valid_categories = {"交通", "天气", "安全", "美食", "购物", "文化", "通用"}
+    tips = [
+        TravelTip(
+            category=t.category if t.category in tip_valid_categories else "通用",
+            content=t.content,
+            priority=max(1, min(3, t.priority)),
+        )
+        for t in llm_out.tips
+    ]
+
+    return Itinerary(
+        city=req.city,
+        start_date=req.start_date,
+        end_date=req.end_date,
+        daily_plans=daily_plans,
+        weather_summary=llm_out.weather_summary,
+        total_estimated_cost=llm_out.total_estimated_cost,
+        budget_items=budget_items,
+        tips=tips,
+        generated_at=datetime.now(),
+    )
+
+
+def _build_llm_prompt(
+    req: TravelRequest,
+    attractions: AttractionList,
+    weather: WeatherForecast,
+    hotels: HotelList,
+) -> str:
+    """构造发送给 DeepSeek 的行程规划 prompt"""
+    import json as _json
+
+    # 压缩景点数据（短字段名减少 token）
+    spots_data: list[dict] = []
+    for s in attractions.items:
+        spots_data.append({
+            "n": s.name,
+            "r": s.rating,
+            "p": s.price,
+            "c": s.category,
+            "a": s.address[:40],
+            "t": s.open_time[:40] if s.open_time else "",
+        })
+
+    hotels_data: list[dict] = []
+    for h in hotels.items:
+        hotels_data.append({
+            "n": h.name,
+            "s": h.star_level,
+            "r": h.rating,
+            "p": h.avg_price,
+            "a": h.address[:40],
+        })
+
+    weather_data: list[dict] = []
+    for w in weather.daily:
+        weather_data.append({
+            "d": str(w.forecast_date),
+            "dw": w.day_weather,
+            "nw": w.night_weather,
+            "th": w.day_temp,
+            "tl": w.night_temp,
+            "w": f"{w.wind_direction}{w.wind_power}",
+        })
+
+    prompt = f"""You are a travel planner. Create a {req.days}-day itinerary for {req.city}, {req.start_date} to {req.end_date}. Budget: {req.budget:.0f} yuan, {req.num_travelers} travelers, preferences: {", ".join(req.preferences) if req.preferences else "general"}.
+
+Spots (n=name,r=rating,p=price_yuan,a=address,t=open_time): {_json.dumps(spots_data, ensure_ascii=False, separators=(",", ":"))}
+Hotels (n=name,s=star,r=rating,p=price_yuan,a=address): {_json.dumps(hotels_data, ensure_ascii=False, separators=(",", ":"))}
+Weather (d=date,dw=day_weather,th=temp_high,tl=temp_low): {_json.dumps(weather_data, ensure_ascii=False, separators=(",", ":"))}
+
+Rules: 2-3 spots/day across morning/afternoon/evening. Group by geographic proximity. Indoor/cultural on rainy days. 1 hotel/night near sights. Budget items for transport/lodging/food/tickets/other. 3-5 tips (weather,food,culture,transport,safety).
+
+Output ONLY valid JSON:
+{{"daily_plans":[{{"day":1,"morning_spots":["name"],"afternoon_spots":["name"],"evening_spots":[],"hotel":"name","notes":["tip"]}}],"weather_summary":"...","budget_items":[{{"category":"交通|住宿|餐饮|门票|购物|其他","description":"...","amount":0}}],"tips":[{{"category":"天气|美食|文化|交通|安全|通用","content":"...","priority":1}}],"total_estimated_cost":0}}
+
+Use EXACT names from the lists. ONLY JSON, no markdown."""
+
+    return prompt
+
+
+async def _llm_plan_itinerary(
+    req: TravelRequest,
+    attractions: AttractionList,
+    weather: WeatherForecast,
+    hotels: HotelList,
+) -> Itinerary | None:
+    """
+    调用 DeepSeek LLM 生成行程。
+
+    Returns:
+        Itinerary 对象，失败时返回 None（调用方降级到硬编码兜底）
+    """
+    from trip_planner.utils.llm import get_llm
+
+    prompt = _build_llm_prompt(req, attractions, weather, hotels)
+    llm = get_llm()
+
+    # DeepSeek 兼容 OpenAI response_format JSON mode
+    from langchain_core.messages import HumanMessage
+
+    response = await llm.ainvoke([
+        HumanMessage(content=prompt),
+        HumanMessage(content="Respond with ONLY the JSON object. No markdown fences, no explanation."),
+    ])
+
+    raw_text = str(response.content).strip()
+
+    # 清理 markdown fence（防御 LLM 不听话的情况）
+    if raw_text.startswith("```"):
+        lines = raw_text.split("\n")
+        lines = [l for l in lines if not l.startswith("```")]
+        raw_text = "\n".join(lines).strip()
+
+    # 截取 JSON 部分（防御 LLM 输出额外文本）
+    brace_start = raw_text.find("{")
+    brace_end = raw_text.rfind("}")
+    if brace_start >= 0 and brace_end > brace_start:
+        raw_text = raw_text[brace_start:brace_end + 1]
+
+    import json as _json
+    try:
+        raw_json = _json.loads(raw_text)
+    except _json.JSONDecodeError:
+        return None  # JSON 解析失败，降级
+
+    try:
+        llm_output = _LLMItinerary.model_validate(raw_json)
+    except Exception:
+        return None  # Pydantic 校验失败，降级
+
+    # 解析为完整 Itinerary
+    return _resolve_llm_output(llm_output, req, attractions, weather, hotels)
 
 
 # ============================================================
@@ -670,14 +924,26 @@ async def aggregate_planner_node(state: TripState) -> dict[str, Any]:
     print(f"  [aggregate]    START @ {now_str} | "
           f"spots={attractions.total_count} weather={len(weather.daily)}d hotels={hotels.total_count}")
 
-    await asyncio.sleep(0.5)  # 模拟 LLM 规划延迟
+    itinerary: Itinerary | None = None
+    planner_used = "fallback"
 
-    itinerary = _build_itinerary(request, attractions, weather, hotels)
+    # ---- LLM 优先：DeepSeek 行程规划 ----
+    try:
+        print(f"  [aggregate]    using DeepSeek LLM planner")
+        itinerary = await _llm_plan_itinerary(request, attractions, weather, hotels)
+        if itinerary is not None:
+            planner_used = "DeepSeek"
+    except Exception as e:
+        print(f"  [aggregate]    LLM failed: {e}  --> fallback to hardcoded planner")
+
+    # ---- 硬编码兜底 ----
+    if itinerary is None:
+        itinerary = _build_itinerary(request, attractions, weather, hotels)
 
     elapsed = time.perf_counter() - node_start
     now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     print(f"  [aggregate]    DONE @ {now_str} | "
           f"elapsed {elapsed:.3f}s | {len(itinerary.daily_plans)} days | "
-          f"cost {itinerary.total_estimated_cost:.0f} yuan")
+          f"planner={planner_used} | cost {itinerary.total_estimated_cost:.0f} yuan")
 
     return {"itinerary": itinerary, "current_step": "done"}
