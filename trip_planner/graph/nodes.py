@@ -43,8 +43,10 @@ from .state import (
 )
 
 # ---- 运行模式 ----
-# 可通过环境变量 USE_MCP=1 开启，或由 test_graph.py 调用 set_use_mcp(True)
 USE_MCP: bool = os.getenv("USE_MCP", "").lower() in ("1", "true", "yes")
+
+# 详情并发控制：最多同时5个 detail 请求，避免打爆 API
+_DETAIL_SEMAPHORE = asyncio.Semaphore(5)
 
 
 def set_use_mcp(value: bool) -> None:
@@ -155,8 +157,142 @@ def _parse_weather_to_daily(raw: dict[str, Any]) -> DailyWeather | None:
 
 
 # ============================================================
-# 内部工具：Mock 数据生成（兜底）
+# 内部工具：POI 详情富化（maps_search_detail）
 # ============================================================
+
+async def _enrich_attraction_with_detail(attraction: Attraction) -> None:
+    """
+    调用 maps_search_detail 补全景点坐标、票价、评分。
+
+    失败则保留原值，不中断流程。
+    """
+    if not attraction.poi_id:
+        return
+
+    async with _DETAIL_SEMAPHORE:
+        try:
+            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            manager = await get_amap_manager()
+            detail = await manager.get_poi_detail(attraction.poi_id)
+        except Exception:
+            return  # 失败不中断
+
+    if detail is None:
+        return
+
+    # --- 坐标 ---
+    loc_str = str(detail.get("location", ""))
+    if loc_str and "," in loc_str:
+        try:
+            lng_str, lat_str = loc_str.split(",", 1)
+            attraction.location = GeoCoord(lng=float(lng_str), lat=float(lat_str))
+        except (ValueError, TypeError):
+            pass
+
+    # --- 评分 ---
+    rating_str = str(detail.get("rating", ""))
+    if rating_str:
+        try:
+            attraction.rating = float(rating_str)
+        except (ValueError, TypeError):
+            pass
+
+    # --- 票价 ---
+    cost_str = str(detail.get("cost", "")).strip()
+    if cost_str:
+        try:
+            attraction.price = float(cost_str)
+        except (ValueError, TypeError):
+            pass
+
+    # --- 营业时间 ---
+    opentime = str(detail.get("opentime2", "") or detail.get("open_time", ""))
+    if opentime:
+        attraction.open_time = opentime
+
+
+async def _enrich_hotel_with_detail(hotel: Hotel) -> None:
+    """
+    调用 maps_search_detail 补全酒店坐标、价格、星级、电话。
+
+    失败则保留原值，不中断流程。
+    """
+    if not hotel.poi_id:
+        return
+
+    async with _DETAIL_SEMAPHORE:
+        try:
+            from trip_planner.amap_mcp.amap_server import get_amap_manager
+            manager = await get_amap_manager()
+            detail = await manager.get_poi_detail(hotel.poi_id)
+        except Exception:
+            return
+
+    if detail is None:
+        return
+
+    # --- 坐标 ---
+    loc_str = str(detail.get("location", ""))
+    if loc_str and "," in loc_str:
+        try:
+            lng_str, lat_str = loc_str.split(",", 1)
+            hotel.location = GeoCoord(lng=float(lng_str), lat=float(lat_str))
+        except (ValueError, TypeError):
+            pass
+
+    # --- 星级 ---
+    star_str = str(detail.get("star", ""))
+    if star_str:
+        try:
+            hotel.star_level = int(star_str)
+        except (ValueError, TypeError):
+            pass
+
+    # --- 评分 ---
+    rating_str = str(detail.get("rating", ""))
+    if rating_str:
+        try:
+            hotel.rating = float(rating_str)
+        except (ValueError, TypeError):
+            pass
+
+    # --- 房价 ---
+    price_str = (str(detail.get("lowest_price", "")) or str(detail.get("cost", ""))).strip()
+    if price_str:
+        try:
+            hotel.avg_price = float(price_str)
+            hotel.price_range = f"{price_str}元起"
+        except (ValueError, TypeError):
+            pass
+
+    # --- 电话 ---
+    tel_str = str(detail.get("tel", "") or detail.get("telephone", ""))
+    if tel_str:
+        hotel.tel = tel_str
+
+
+async def _enrich_batch(items: list, enrich_fn, max_enrich: int, label: str) -> None:
+    """
+    并行调用详情接口，富化前 max_enrich 条记录。
+
+    使用 asyncio.gather 并发，单条失败不影响其他。
+    """
+    if not items:
+        return
+    to_enrich = items[:max_enrich]
+    if not to_enrich:
+        return
+
+    start = time.perf_counter()
+    results = await asyncio.gather(
+        *(enrich_fn(item) for item in to_enrich),
+        return_exceptions=True,
+    )
+    ok = sum(1 for r in results if r is None)  # enrich returns None on success
+    fail = sum(1 for r in results if isinstance(r, Exception))
+    elapsed = time.perf_counter() - start
+    if ok > 0 or fail > 0:
+        print(f"  [{label}] detail enrich: {ok} ok, {fail} fail in {elapsed:.2f}s")
 
 _MOCK_SPOTS: dict[str, list[dict[str, Any]]] = {
     "杭州": [
@@ -386,6 +522,8 @@ async def spot_agent_node(state: TripState) -> dict[str, Any]:
                 items = [a for a in (_parse_poi_to_attraction(r) for r in raw_list) if a is not None]
                 items = items[:20]  # 限制最多20个景点
                 if items:
+                    # 并行调用 detail 补全坐标/票价/评分（前10个）
+                    await _enrich_batch(items, _enrich_attraction_with_detail, max_enrich=10, label="spot_agent")
                     attractions = AttractionList(city=request.city, items=items, total_count=len(items))
                     print(f"  [spot_agent]   MCP returned {len(items)} spots")
         except Exception as e:
@@ -436,6 +574,10 @@ async def weather_agent_node(state: TripState) -> dict[str, Any]:
                         city=request.city, adcode="", daily=daily, update_time=datetime.now(),
                     )
                     print(f"  [weather_agent] MCP returned {len(daily)} days forecast")
+                    # 高德天气MCP仅返回当前时刻起未来数日的短期预报，
+                    # 无法获取数月后的远期历史预报数据，当前用作天气趋势参考
+                    print(f"  [weather_agent] NOTE: Amap MCP weather only provides near-term forecast; "
+                          f"trip dates ({request.start_date}) may differ from forecast dates ({daily[0].forecast_date})")
         except Exception as e:
             print(f"  [weather_agent] MCP failed: {e}  --> fallback to mock")
 
@@ -477,6 +619,8 @@ async def hotel_agent_node(state: TripState) -> dict[str, Any]:
                 items = [h for h in (_parse_poi_to_hotel(r) for r in raw_list) if h is not None]
                 items = items[:10]  # 限制最多10家酒店
                 if items:
+                    # 并行调用 detail 补全坐标/房价/星级（前5个）
+                    await _enrich_batch(items, _enrich_hotel_with_detail, max_enrich=5, label="hotel_agent")
                     hotels = HotelList(city=request.city, items=items, total_count=len(items))
                     print(f"  [hotel_agent]   MCP returned {len(items)} hotels")
         except Exception as e:

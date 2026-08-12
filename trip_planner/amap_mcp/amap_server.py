@@ -149,6 +149,21 @@ class AmapMCPManager:
         result = await tool.ainvoke({"city": city})
         return self._normalize_result(result)
 
+    async def get_poi_detail(self, poi_id: str) -> dict[str, Any] | None:
+        """
+        获取 POI 详细信息（坐标、价格、评分等）。
+
+        text_search 结果缺少 location / price / rating，
+        需通过 maps_search_detail 逐条补全。
+        """
+        tool = self._find_tool("maps_search_detail")
+        if tool is None:
+            raise RuntimeError("未找到 maps_search_detail 工具")
+
+        result = await tool.ainvoke({"id": poi_id})
+        items = self._normalize_result(result)
+        return items[0] if items else None
+
     # ------------------------------------------------------------------
     # 工具方法
     # ------------------------------------------------------------------
