@@ -1,0 +1,28 @@
+# Virtual environment
+venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Claude Code
+.claude/
+claude.md
+CLAUDE.md
+
+# Environment (contains real keys, use .env.example as template)
+.env
+
+# OS
+.DS_Store
+Thumbs.db
